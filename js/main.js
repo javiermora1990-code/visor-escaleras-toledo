@@ -254,6 +254,56 @@ function loadGLB(url, onPct) {
 
 const SIN_SOMBRA = /^(Cubierta|Lucernario|Muro_|Ventana_|Montante_|Correa_|Cercha_|Cruz_|Campanas|Suelo|Canalizacion|Puerta_seccional)/;
 
+// ---------- Mapas de luz horneados en Blender (assets/luz). ?luz=0 muestra la luz en tiempo real ----------
+const CON_LUZ = new URLSearchParams(location.search).get('luz') !== '0';
+
+async function aplicarLuzHorneada(root) {
+  // Misma curva de color que Blender (AgX): levanta las sombras como en los renders
+  renderer.toneMapping = THREE.AgXToneMapping;
+  renderer.toneMappingExposure = 1.15;
+  const info = await (await fetch('assets/luz/luz.json')).json();
+  const cargador = new THREE.TextureLoader();
+  const mapas = {};
+  await Promise.all(Object.keys(info).map(async (g) => {
+    const t = await cargador.loadAsync(`assets/luz/${g}.webp`);
+    t.flipY = false;
+    t.colorSpace = THREE.SRGBColorSpace;
+    t.anisotropy = 8;
+    mapas[g] = t;
+  }));
+  const sombras = [];
+  root.traverse((grupo) => {
+    const g = grupo.userData.lightmap;
+    if (!g || !mapas[g]) return;
+    // El mapa del suelo también lo usan las pintadas, pero en su segunda capa UV
+    const canal = grupo.userData.lm_uv ?? 0;
+    const clave = `${g}:${canal}`;
+    if (!mapas[clave]) {
+      mapas[clave] = mapas[g].clone();
+      mapas[clave].channel = canal;
+    }
+    grupo.traverse((o) => {
+      if (!o.isMesh) return;
+      const m = o.material;
+      o.material = new THREE.MeshBasicMaterial({
+        name: m.name, color: m.color, map: m.map, side: m.side,
+        transparent: m.transparent, opacity: m.opacity, alphaTest: m.alphaTest, depthWrite: m.depthWrite,
+        lightMap: mapas[clave], lightMapIntensity: Math.PI * info[g].escala,
+      });
+      o.receiveShadow = false;
+      if (g === 'suelo' && canal === 0) sombras.push(o);
+    });
+  });
+  // La nave ya trae sus sombras horneadas: en tiempo real solo proyecta el personaje
+  root.traverse((o) => { if (o.isMesh) o.castShadow = false; });
+  for (const o of sombras) {
+    const capa = new THREE.Mesh(o.geometry, new THREE.ShadowMaterial({ opacity: 0.28, polygonOffset: true, polygonOffsetFactor: -1 }));
+    capa.receiveShadow = true;
+    capa.raycast = () => {};
+    o.add(capa);
+  }
+}
+
 async function init() {
   try {
     let pNave = 0, pAsesor = 0;
@@ -330,6 +380,8 @@ async function init() {
         clickableStair.push(o);
       }
     });
+
+    if (CON_LUZ) await aplicarLuzHorneada(naveRoot);
 
     scene.add(naveRoot);
     hotspots.registerNaveMeshes(naveRoot);

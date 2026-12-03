@@ -1,0 +1,65 @@
+{
+ "suelo": {
+  "escala": 1.7891,
+  "px": 2048,
+  "muestras": 192,
+  "segundos": 40,
+  "media": 0.3905
+ },
+ "muros": {
+  "escala": 1.5631,
+  "px": 1024,
+  "muestras": 256,
+  "segundos": 8,
+  "media": 0.5774
+ },
+ "estructura": {
+  "escala": 2.5654,
+  "px": 1024,
+  "muestras": 256,
+  "segundos": 5,
+  "media": 0.4579
+ },
+ "entreplanta": {
+  "escala": 3.0,
+  "px": 1024,
+  "muestras": 512,
+  "segundos": 6,
+  "media": 0.1941
+ },
+ "oficina": {
+  "escala": 2.431,
+  "px": 1024,
+  "muestras": 768,
+  "segundos": 10,
+  "media": 0.2537
+ },
+ "racks": {
+  "escala": 0.629,
+  "px": 2048,
+  "muestras": 768,
+  "segundos": 54,
+  "media": 0.1233
+ },
+ "bancos": {
+  "escala": 1.5898,
+  "px": 2048,
+  "muestras": 768,
+  "segundos": 52,
+  "media": 0.1292
+ },
+ "almacen": {
+  "escala": 0.3506,
+  "px": 2048,
+  "muestras": 256,
+  "segundos": 6,
+  "media": 0.0249
+ },
+ "equipo": {
+  "escala": 1.4068,
+  "px": 2048,
+  "muestras": 256,
+  "segundos": 9,
+  "media": 0.0739
+ }
+}
