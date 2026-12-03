@@ -1,13 +1,11 @@
 import * as THREE from 'three';
 
-const WALK_BASE_SPEED = 1.24 / 1.20;          // 1.0333 m/s a timeScale 1.0 (calibrado con Caminar)
-const WALK_TIME_SCALE = 1.30;                 // paso ágil y natural (~1.34 m/s)
+const WALK_CYCLE_DIST = 1.9297;               // avance de un ciclo de Caminar (lo imprime export_asesor_anim.py)
+const WALK_TIME_SCALE = 1.0;
 const STEP_SIZE = 0.222915;                   // paso exacto medido sobre los 21 peldaños (4.4583 / 20)
 const STEP_COUNT = 21;
 const CLIMB_SPAN = STEP_COUNT * STEP_SIZE;    // 4.681215 m exactos (Peldaño 0 suelo -> Peldaño 21)
-const CLIMB_UP_BASE = (2 * STEP_SIZE) / (40 / 30);    // 0.3343725 m/s a timeScale 1.0
-const CLIMB_DOWN_BASE = (2 * STEP_SIZE) / (36 / 30);  // 0.3715250 m/s a timeScale 1.0
-const CLIMB_TIME_SCALE = 1.20;
+const CLIMB_TIME_SCALE = 1.0;                 // cada ciclo de Subir/Bajar avanza 2 peldaños
 const STAIR_START_PHASE = 0.30;               // u=0.30: pie izquierdo centrado plano en el peldaño, derecho en vuelo
 
 // Coordenadas exactas medidas sobre los 21 peldaños reales de escena_12mas9.blend:
@@ -25,9 +23,6 @@ export const STAIR = {
   footPos: new THREE.Vector3(-4.58, 0, -4.0),
   topPos: new THREE.Vector3(1.38, 4.678, -4.0),
 };
-
-export const WORKBENCH_SPOT = new THREE.Vector3(-6.8, 0, -8.45);
-export const WALKWAY_SPOT = new THREE.Vector3(-6.9, 0, -5.55);
 
 // Obstáculos 2D en planta baja [minX, maxX, minZ, maxZ]
 const GROUND_OBSTACLES = [
@@ -95,6 +90,16 @@ export class CharacterController {
     this.currentAction = null;
     this.currentAnimName = '';
 
+    // Velocidades (m/s a timeScale 1) sacadas de la duración real de cada ciclo, para que los pies no patinen
+    const dur = (n) => this.actions[n].getClip().duration;
+    this.walkSpeed = (WALK_CYCLE_DIST / dur('Caminar')) * WALK_TIME_SCALE;
+    this.climbUpSpeed = ((2 * STEP_SIZE) / dur('Subir_escalera')) * CLIMB_TIME_SCALE;
+    this.climbDownSpeed = ((2 * STEP_SIZE) / dur('Bajar_escalera')) * CLIMB_TIME_SCALE;
+
+    // Voz de la bienvenida (sincronizada con la animación Saludo)
+    this.voice = new Audio('assets/audio/Bienvenida_Alvaro.mp3');
+    this.voice.preload = 'auto';
+
     // Estado de navegación
     this.level = 'ground'; // 'ground' | 'mezzanine'
     this.mode = 'idle';    // 'idle' | 'walk_to' | 'on_stairs' | 'climb_up' | 'climb_down' | 'action_once'
@@ -104,6 +109,8 @@ export class CharacterController {
     this.stairS = 0;       // progreso en [0, CLIMB_SPAN] (0 = suelo, CLIMB_SPAN = peldaño 21)
     this.stairFacing = 1;  // +1 mirando arriba (+X), -1 mirando abajo (-X)
     this.stairStage = '';  // 'approach' | 'climb' | 'exit'
+    this.exitHold = null;  // al salir de la escalera con la flecha pulsada: seguir recto hasta soltarla
+    this.stairHold = null; // flechas mantenidas en la escalera y el sentido que se les dio al pulsarlas
     this.paused = false;   // pausa manual con barra espaciadora
     this.actionTimer = 0;
     this.actionDoneCb = null;
@@ -111,7 +118,7 @@ export class CharacterController {
     // Aro indicador en el suelo al hacer clic
     this._createTargetRing();
 
-    // Arrancar en Idle y lanzar un saludo breve de bienvenida
+    // Arrancar en reposo; la bienvenida la lanza el botón de entrada
     this.playAnim('Idle', { fade: 0 });
   }
 
@@ -140,6 +147,7 @@ export class CharacterController {
   playAnim(name, { fade = 0.22, loop = THREE.LoopRepeat, timeScale = 1.0, startPhase = 0 } = {}) {
     const next = this.actions[name];
     if (!next) return;
+    if (name !== 'Saludo' && name !== 'Idle') this.voice.pause(); // al echar a andar, calla
     if (this.currentAnimName === name && loop === THREE.LoopRepeat) {
       next.timeScale = timeScale;
       return;
@@ -173,14 +181,12 @@ export class CharacterController {
   }
 
   greetWelcome() {
-    this.playOnce('Saludo', 2.9, () => {
+    this.voice.currentTime = 0;
+    this.voice.play().catch(() => {});
+    this.playOnce('Saludo', this.actions.Saludo.getClip().duration, () => {
       this.mode = 'idle';
       this.playAnim('Idle', { fade: 0.35 });
     });
-  }
-
-  setModelVisible(visible) {
-    this.model.visible = visible;
   }
 
   walkTo(point, { showRing = true, endYaw = null, onArrive = null } = {}) {
@@ -220,36 +226,6 @@ export class CharacterController {
     this.stairS = 0;
   }
 
-  goToWorkbenchAndShowPlans(onOpenPlans) {
-    const arriveAction = () => {
-      this.playOnce('Coger_planos', 3.9, () => {
-        this.mode = 'idle';
-        this.playAnim('Idle', { fade: 0.3 });
-      });
-      // Abrir el visor justo cuando levanta los planos (~1.6 s)
-      setTimeout(() => onOpenPlans?.(), 1450);
-    };
-
-    if (this.level === 'mezzanine') {
-      this.startClimbDown(() => {
-        this.walkTo(WORKBENCH_SPOT, { showRing: false, endYaw: Math.PI, onArrive: arriveAction });
-      });
-    } else {
-      this.walkTo(WORKBENCH_SPOT, { showRing: false, endYaw: Math.PI, onArrive: arriveAction });
-    }
-  }
-
-  teleportTo(pos, yaw, level = 'ground') {
-    this.mode = 'idle';
-    this.targetPos = null;
-    this.ring.visible = false;
-    this.level = level;
-    this.root.position.copy(pos);
-    this.yaw = yaw;
-    this.root.rotation.y = yaw;
-    this.playAnim('Idle', { fade: 0.15 });
-  }
-
   isClimbing() {
     return this.mode === 'on_stairs' || this.mode === 'climb_up' || this.mode === 'climb_down';
   }
@@ -269,6 +245,7 @@ export class CharacterController {
     this.onArrive = null;
     this.paused = false;
     this.mode = 'on_stairs';
+    this.stairHold = { keys: null, drive: fromTop ? -1 : 1 };
     if (fromTop) {
       this.stairFacing = -1;
       this.stairS = CLIMB_SPAN;
@@ -332,7 +309,11 @@ export class CharacterController {
     return Math.abs(diff);
   }
 
-  update(dt, manualDir = null, rawFwd = 0) {
+  update(dt, manualDir = null, rawFwd = 0, rawRight = 0) {
+    if (!manualDir) {
+      this.stairHold = null;
+      this.exitHold = null;
+    }
     dt = Math.min(dt, 0.08);
     if (!this.paused) {
       this.mixer.update(dt);
@@ -354,11 +335,12 @@ export class CharacterController {
       }
       this.mode = 'on_stairs';
       this.onArrive = null;
+      this.stairHold = null;
     }
 
     // Control manual directo sobre la escalera (flechas / WASD / joystick; soltar = pausa exacta en el peldaño)
     if (this.mode === 'on_stairs') {
-      this._updateOnStairsManual(dt, manualDir, rawFwd);
+      this._updateOnStairsManual(dt, manualDir, rawFwd, rawRight);
       return;
     }
 
@@ -370,8 +352,12 @@ export class CharacterController {
       this.ring.visible = false;
       this.actionDoneCb = null;
 
-      const moveSpeed = WALK_BASE_SPEED * WALK_TIME_SCALE;
+      const moveSpeed = this.walkSpeed;
       const dir = manualDir.clone().normalize();
+      if (this.exitHold) {
+        if (this.exitHold.keys === this._keys(rawFwd, rawRight)) dir.set(this.exitHold.x, 0, 0);
+        else this.exitHold = null;
+      }
       const targetYaw = Math.atan2(dir.x, dir.z);
       this._turnToward(targetYaw, dt, 9.0);
 
@@ -435,7 +421,7 @@ export class CharacterController {
           if (cb) cb();
         }
       } else {
-        const moveSpeed = WALK_BASE_SPEED * WALK_TIME_SCALE;
+        const moveSpeed = this.walkSpeed;
         const step = Math.min(dist, moveSpeed * dt);
         this._turnToward(Math.atan2(dx, dz), dt, 9.0);
         this.root.position.x += (dx / dist) * step;
@@ -471,20 +457,37 @@ export class CharacterController {
     this.mixer.update(0);
   }
 
-  _updateOnStairsManual(dt, manualDir, rawFwd = 0) {
-    // Calcular intención a lo largo de la escalera (+1 subir hacia +X, -1 bajar hacia -X, 0 pausa)
-    let drive = 0;
-    if (manualDir && manualDir.lengthSq() > 0.01) {
-      const dir = manualDir.clone().normalize();
-      if (Math.abs(dir.x) > 0.22) {
-        drive = Math.sign(dir.x);
-      } else if (Math.abs(rawFwd) > 0.1) {
-        // Si la cámara mira perpendicular a la escalera, Flecha Arriba/W sube y Abajo/S baja
-        drive = Math.sign(rawFwd);
+  _keys(rawFwd, rawRight) {
+    const eje = (v) => (Math.abs(v) > 0.35 ? Math.sign(v) : 0);
+    return `${eje(rawFwd)},${eje(rawRight)}`;
+  }
+
+  // Sentido en la escalera (+1 subir, -1 bajar, 0 nada). Se decide según la cámara al pulsar la flecha
+  // y se mantiene mientras no se suelte: girar la cámara no da la vuelta al personaje.
+  _stairDrive(manualDir, rawFwd, rawRight) {
+    if (!manualDir || manualDir.lengthSq() <= 0.01) return 0;
+    const eje = (v) => (Math.abs(v) > 0.35 ? Math.sign(v) : 0);
+    const keys = this._keys(rawFwd, rawRight);
+    const hold = this.stairHold;
+    if (hold) {
+      // Recién entrado en la escalera: adoptar las teclas que ya estaban pulsadas
+      if (hold.keys === null) hold.keys = keys;
+      const mismoAvance = eje(rawFwd) !== 0 && hold.keys.startsWith(`${eje(rawFwd)},`);
+      if (hold.drive !== 0 && (hold.keys === keys || mismoAvance)) {
+        hold.keys = keys;
+        return hold.drive;
       }
-    } else if (Math.abs(rawFwd) > 0.1) {
-      drive = Math.sign(rawFwd);
     }
+    const dir = manualDir.clone().normalize();
+    let drive = 0;
+    if (Math.abs(dir.x) > 0.22) drive = Math.sign(dir.x);
+    else if (Math.abs(rawFwd) > 0.1) drive = Math.sign(rawFwd); // cámara de lado: arriba sube, abajo baja
+    this.stairHold = { keys, drive };
+    return drive;
+  }
+
+  _updateOnStairsManual(dt, manualDir, rawFwd = 0, rawRight = 0) {
+    const drive = this._stairDrive(manualDir, rawFwd, rawRight);
 
     const animName = this.stairFacing > 0 ? 'Subir_escalera' : 'Bajar_escalera';
 
@@ -494,6 +497,8 @@ export class CharacterController {
       if (act) act.timeScale = 0;
       const prog = this.stairFacing > 0 ? this.stairS : (CLIMB_SPAN - this.stairS);
       this._syncStairPhase(animName, prog);
+      // Terminar el giro aunque se suelte a medias, para que cuerpo y animación coincidan
+      this._turnToward(this.stairFacing > 0 ? Math.PI / 2 : -Math.PI / 2, dt, 12.0);
       return;
     }
 
@@ -513,7 +518,7 @@ export class CharacterController {
     const targetYaw = this.stairFacing > 0 ? Math.PI / 2 : -Math.PI / 2;
     this._turnToward(targetYaw, dt, 12.0);
 
-    const speed = (this.stairFacing > 0 ? CLIMB_UP_BASE : CLIMB_DOWN_BASE) * CLIMB_TIME_SCALE;
+    const speed = this.stairFacing > 0 ? this.climbUpSpeed : this.climbDownSpeed;
     this.stairS += drive * speed * dt;
 
     // Salida fluida hacia la entreplanta al llegar arriba
@@ -521,6 +526,7 @@ export class CharacterController {
       this.stairS = CLIMB_SPAN;
       this.level = 'mezzanine';
       this.mode = 'idle';
+      this.exitHold = this.stairHold && { keys: this.stairHold.keys, x: 1 };
       this.root.position.set(1.16, STAIR.yMezz, STAIR.z);
       this.playAnim('Caminar', { fade: 0.16, timeScale: WALK_TIME_SCALE });
       return;
@@ -531,6 +537,7 @@ export class CharacterController {
       this.stairS = 0;
       this.level = 'ground';
       this.mode = 'idle';
+      this.exitHold = this.stairHold && { keys: this.stairHold.keys, x: -1 };
       this.root.position.set(-4.36, 0, STAIR.z);
       this.playAnim('Caminar', { fade: 0.16, timeScale: WALK_TIME_SCALE });
       return;
@@ -556,7 +563,7 @@ export class CharacterController {
       const dz = target.z - pos.z;
       const dist = Math.hypot(dx, dz);
       if (dist > 0.05) {
-        const spd = WALK_BASE_SPEED * WALK_TIME_SCALE;
+        const spd = this.walkSpeed;
         this._turnToward(Math.atan2(dx, dz), dt, 9.0);
         pos.x += (dx / dist) * Math.min(dist, spd * dt);
         pos.z += (dz / dist) * Math.min(dist, spd * dt);
@@ -576,7 +583,7 @@ export class CharacterController {
     } else if (this.stairStage === 'climb') {
       this._turnToward(Math.PI / 2, dt, 12.0);
       this.playAnim('Subir_escalera', { fade: 0.14, timeScale: CLIMB_TIME_SCALE, startPhase: STAIR_START_PHASE });
-      this.stairS += CLIMB_UP_BASE * CLIMB_TIME_SCALE * dt;
+      this.stairS += this.climbUpSpeed * dt;
       if (this.stairS >= CLIMB_SPAN) {
         this.stairS = CLIMB_SPAN;
         pos.set(STAIR.xEndUp, STAIR.yMezz, STAIR.z);
@@ -592,7 +599,7 @@ export class CharacterController {
       const dz = STAIR.topPos.z - pos.z;
       const dist = Math.hypot(dx, dz);
       if (dist > 0.05) {
-        const spd = WALK_BASE_SPEED * WALK_TIME_SCALE;
+        const spd = this.walkSpeed;
         this._turnToward(Math.atan2(dx, dz), dt, 9.0);
         pos.x += (dx / dist) * Math.min(dist, spd * dt);
         pos.z += (dz / dist) * Math.min(dist, spd * dt);
@@ -617,7 +624,7 @@ export class CharacterController {
       const dz = target.z - pos.z;
       const dist = Math.hypot(dx, dz);
       if (dist > 0.05) {
-        const spd = WALK_BASE_SPEED * WALK_TIME_SCALE;
+        const spd = this.walkSpeed;
         this._turnToward(Math.atan2(dx, dz), dt, 9.0);
         pos.x += (dx / dist) * Math.min(dist, spd * dt);
         pos.z += (dz / dist) * Math.min(dist, spd * dt);
@@ -638,7 +645,7 @@ export class CharacterController {
     } else if (this.stairStage === 'climb') {
       this._turnToward(-Math.PI / 2, dt, 12.0);
       this.playAnim('Bajar_escalera', { fade: 0.14, timeScale: CLIMB_TIME_SCALE, startPhase: STAIR_START_PHASE });
-      this.stairS += CLIMB_DOWN_BASE * CLIMB_TIME_SCALE * dt;
+      this.stairS += this.climbDownSpeed * dt;
       if (this.stairS >= CLIMB_SPAN) {
         this.stairS = CLIMB_SPAN;
         pos.set(STAIR.xEndDown, 0, STAIR.z);
@@ -654,7 +661,7 @@ export class CharacterController {
       const dz = STAIR.footPos.z - pos.z;
       const dist = Math.hypot(dx, dz);
       if (dist > 0.05) {
-        const spd = WALK_BASE_SPEED * WALK_TIME_SCALE;
+        const spd = this.walkSpeed;
         this._turnToward(Math.atan2(dx, dz), dt, 9.0);
         pos.x += (dx / dist) * Math.min(dist, spd * dt);
         pos.z += (dz / dist) * Math.min(dist, spd * dt);

@@ -12,159 +12,10 @@
 <body>
   <canvas id="canvas3d" aria-label="Showroom 3D interactivo de Protecciones Toledo"></canvas>
 
-  <!-- Capa de etiquetas espaciales 3D -->
-  <div id="hotspots-layer" class="hotspots-layer" aria-hidden="false"></div>
-  <div id="dims-layer" class="dims-layer" hidden></div>
-
-  <!-- Barra superior -->
-  <header class="topbar">
-    <div class="brand-card">
-      <div class="brand-badge">PT</div>
-      <div class="brand-text">
-        <h1>Protecciones Toledo</h1>
-        <p>Escalera Modular 12+9 · 45° · Acero Galvanizado</p>
-      </div>
-    </div>
-
-    <div class="mode-switch" role="tablist" aria-label="Modo de cámara">
-      <button type="button" class="mode-btn is-active" data-mode="third" role="tab" aria-selected="true">
-        <span class="dot"></span>3ª Persona
-      </button>
-      <button type="button" class="mode-btn" data-mode="first" role="tab" aria-selected="false">
-        1ª Persona
-      </button>
-      <button type="button" class="mode-btn" data-mode="orbit" role="tab" aria-selected="false">
-        Vista Libre
-      </button>
-    </div>
-
-    <div class="top-actions">
-      <button type="button" id="btn-xray" class="action-pill" aria-pressed="false" title="Mostrar cotas 3D y resaltar producto">
-        Cotas y Rayos X
-      </button>
-      <button type="button" id="btn-plans" class="action-pill" title="Abrir los 6 planos técnicos">
-        Planos (6)
-      </button>
-      <button type="button" id="btn-calc" class="action-pill accent" title="Calcular escalera según altura">
-        Calculador
-      </button>
-    </div>
-  </header>
-
-  <!-- Acción contextual flotante (ej. Subir/Bajar escalera, Ver planos) -->
-  <div id="context-bar" class="context-bar" hidden>
-    <button type="button" id="context-btn" class="context-btn"></button>
-  </div>
-
-  <!-- Panel lateral de detalle técnico (se abre al pulsar un punto de interés) -->
-  <aside id="info-card" class="info-card" hidden aria-live="polite">
-    <div class="info-head">
-      <span id="info-tag" class="info-tag">ESPECIFICACIÓN</span>
-      <button type="button" id="info-close" class="icon-close" aria-label="Cerrar ficha">✕</button>
-    </div>
-    <h2 id="info-title">Título</h2>
-    <p id="info-desc">Descripción</p>
-    <dl id="info-specs" class="info-specs"></dl>
-    <div class="info-footer">
-      <button type="button" id="info-action" class="btn-primary" hidden>Acción</button>
-      <button type="button" id="info-reset" class="btn-ghost">Volver al recorrido</button>
-    </div>
-  </aside>
-
-  <!-- Cajón lateral del Calculador modular -->
-  <aside id="calc-drawer" class="calc-drawer" hidden>
-    <div class="info-head">
-      <span class="info-tag">CONFIGURADOR MODULAR</span>
-      <button type="button" id="calc-close" class="icon-close" aria-label="Cerrar calculador">✕</button>
-    </div>
-    <h2>¿Qué escalera necesitas?</h2>
-    <p class="calc-sub">Ajusta la altura a salvar y te indicamos la combinación modular óptima en acero S235 JR galvanizado.</p>
-
-    <label class="calc-field">
-      <div class="calc-label-row">
-        <span>Altura a salvar</span>
-        <strong id="calc-height-val">4,68 m</strong>
-      </div>
-      <input type="range" id="calc-height" min="1.2" max="5.0" step="0.05" value="4.68">
-    </label>
-
-    <div class="calc-field">
-      <span>Inclinación preferida</span>
-      <div class="seg-group" id="calc-angle-group">
-        <button type="button" class="seg-btn is-active" data-angle="45">45° Estándar</button>
-        <button type="button" class="seg-btn" data-angle="60">60° Compacta</button>
-        <button type="button" class="seg-btn" data-angle="0">0° Pasarela</button>
-      </div>
-    </div>
-
-    <div class="calc-result" id="calc-result">
-      <div class="calc-big" id="calc-combo">21 peldaños (12 + 9)</div>
-      <dl class="info-specs" id="calc-specs"></dl>
-    </div>
-
-    <div class="calc-contact">
-      <a id="calc-mailto" class="btn-primary full" href="mailto:info@proteccionestoledo.com">Solicitar presupuesto con estas medidas</a>
-      <div class="contact-meta">
-        <span>Tel. <a href="tel:+34925328008">+34 925 32 80 08</a></span>
-        <span>·</span>
-        <span>info@proteccionestoledo.com</span>
-      </div>
-    </div>
-  </aside>
-
-  <!-- Barra inferior: paradas rápidas + ayuda -->
-  <footer class="bottombar">
-    <nav class="stops-nav" aria-label="Recorrido rápido">
-      <button type="button" class="stop-btn is-active" data-stop="general">General</button>
-      <button type="button" class="stop-btn" data-stop="escalera">Escalera 12+9</button>
-      <button type="button" class="stop-btn" data-stop="entreplanta">Entreplanta</button>
-      <button type="button" class="stop-btn" data-stop="pasarela">Pasarela 0°</button>
-      <button type="button" class="stop-btn" data-stop="mesa">Mesa planos</button>
-    </nav>
-    <div id="hint-pill" class="hint-pill">
-      Flechas / WASD para caminar y subir o bajar la escalera (suelta para pausar) · Arrastra para orbitar
-    </div>
-  </footer>
-
-  <!-- Joystick táctil (solo visible en dispositivos táctiles en modo 3ª/1ª persona) -->
+  <!-- Joystick táctil (solo visible en dispositivos táctiles) -->
   <div id="touch-joy" class="touch-joy" hidden aria-hidden="true">
     <div class="joy-base">
       <div id="joy-knob" class="joy-knob"></div>
-    </div>
-  </div>
-
-  <!-- Modal Visor de los 6 Planos Técnicos -->
-  <div id="plans-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="plans-modal-title">
-    <div class="modal-window">
-      <div class="modal-header">
-        <div>
-          <span class="info-tag">DOCUMENTACIÓN TÉCNICA</span>
-          <h2 id="plans-modal-title">Planos técnicos · Acero S235 JR Galvanizado</h2>
-        </div>
-        <button type="button" id="plans-close" class="icon-close" aria-label="Cerrar planos">✕</button>
-      </div>
-
-      <div class="modal-body">
-        <aside class="plans-list" id="plans-list"></aside>
-        <div class="plan-stage">
-          <div class="plan-toolbar">
-            <div class="plan-caption">
-              <strong id="plan-active-title">Plano 1</strong>
-              <span id="plan-active-sub">Medidas</span>
-            </div>
-            <div class="plan-zoom-controls">
-              <button type="button" id="plan-zoom-out" class="mini-btn" aria-label="Alejar">−</button>
-              <span id="plan-zoom-pct">100 %</span>
-              <button type="button" id="plan-zoom-in" class="mini-btn" aria-label="Acercar">+</button>
-              <button type="button" id="plan-zoom-reset" class="mini-btn">Ajustar</button>
-              <a id="plan-download" class="mini-btn accent" href="#" download>Descargar PNG</a>
-            </div>
-          </div>
-          <div class="plan-viewport" id="plan-viewport">
-            <img id="plan-img" src="" alt="Plano técnico seleccionado" draggable="false">
-          </div>
-        </div>
-      </div>
     </div>
   </div>
 
@@ -172,7 +23,7 @@
   <div id="loader" class="loader" role="status">
     <div class="loader-card">
       <div class="loader-logo">
-        <span class="brand-badge lg">PT</span>
+        <span class="brand-badge">PT</span>
         <div>
           <strong>Protecciones Toledo</strong>
           <small>Showroom 3D Interactivo</small>
@@ -183,6 +34,7 @@
         <span id="loader-text">Iniciando visor 3D…</span>
         <span id="loader-pct">0 %</span>
       </div>
+      <button type="button" id="btn-entrar" class="loader-enter" hidden>Entrar</button>
     </div>
   </div>
 
