@@ -2,9 +2,16 @@ import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { computeBoundsTree, acceleratedRaycast } from 'three-mesh-bvh';
 
 import { CharacterController, STAIR } from './character.js';
 import { initJoystick } from './joystick.js';
+import { MapaColisiones } from './colisiones.js';
+
+// Rayos acelerados (BVH): la cámara comprueba cada fotograma si tiene una pared o el tablero delante
+THREE.BufferGeometry.prototype.computeBoundsTree = computeBoundsTree;
+THREE.Mesh.prototype.raycast = acceleratedRaycast;
+const DEPURAR = new URLSearchParams(location.search).has('colisiones');
 
 // ---------- Loader UI ----------
 const loaderEl = document.getElementById('loader');
@@ -75,6 +82,8 @@ const tpState = {
 
 let character = null;
 let naveRoot = null;
+let mapa = null;
+const choqueCamara = [];   // mallas que frenan la cámara
 const clickableGround = [];
 const clickableStair = [];
 const joyInput = initJoystick();
@@ -188,6 +197,208 @@ function sombrasFijas(root) {
   mallas.forEach((o) => { o.castShadow = false; });
 }
 
+// La cámara choca con muros, estructura, entreplanta, oficina (vidrio incluido), racks y suelo.
+// La escalera, la barandilla, las plantas y los objetos pequeños no la frenan, para que no dé saltos.
+const CAMARA_CHOCA = /^(LM_(muros|estructura|entreplanta|oficina|racks|almacen)|Suelo|Oficina_vidrio)/;
+function prepararChoqueCamara(root) {
+  root.traverse((o) => {
+    if (!o.isMesh || o.isInstancedMesh) return;
+    let p = o;
+    while (p && p !== root && !CAMARA_CHOCA.test(p.name)) p = p.parent;
+    if (!p || p === root) return;
+    o.geometry.computeBoundsTree();
+    choqueCamara.push(o);
+  });
+}
+
+// Puerta de vidrio de la oficina (x 2,49…2,51 / z −4,44…−3,56), encajada entre los montantes del marco
+// (cara exterior en x 2,45; el de −Z con cara interior en z −4,42). Cuando el personaje se acerca por la
+// entreplanta, primero sale 7,5 cm hacia fuera, librando el marco, y luego se desliza hacia −Z por
+// delante del vidrio fijo, solo hasta dejar el pomo a 4 cm del montante (paso libre de 0,66 m). Al
+// cerrar hace lo mismo al revés. El vinilo del muro oeste es un solo rectángulo
+// que cruza la puerta: se parte en tres y el trozo central viaja con ella.
+// El pomo (barra negra de 0,7 m) viene dentro de la malla fija de la oficina, en el canto −Z: se saca de
+// ella, se lleva por simetría al canto +Z (el que cierra) y se cuelga de la puerta para que viaje con ella.
+const PUERTA = {
+  centro: new THREE.Vector3(2.5, 0, -4.0), z0: -4.44, z1: -3.56, abre: 1.8, apertura: 0,
+  salida: 0.075,     // separación hacia fuera (−X)
+  recorrido: 0.68,   // deslizamiento hacia −Z
+  tSalida: 0.2,      // parte de la apertura que ocupa la salida
+};
+const POMO = new THREE.Box3(new THREE.Vector3(2.42, 5.45, -4.35), new THREE.Vector3(2.47, 6.2, -4.29));
+
+function moverPomo(root, puerta) {
+  const malla = root.getObjectByName('Oficina_paneles002');
+  if (!malla?.geometry.index) return;
+  malla.updateMatrixWorld(true);
+  puerta.updateMatrixWorld(true);
+  const g = malla.geometry, pos = g.attributes.position, idx = g.index;
+  const v = new THREE.Vector3();
+  const tris = triangulosDentro(malla, POMO);
+  if (!tris.length) return;
+  // Pieza nueva con los mismos atributos (UV de textura y de luz incluidos)
+  const usados = [...new Set(tris.flatMap((t) => [idx.getX(t), idx.getX(t + 1), idx.getX(t + 2)]))];
+  const nuevo = new Map(usados.map((i, n) => [i, n]));
+  const pieza = new THREE.BufferGeometry();
+  for (const [nombre, attr] of Object.entries(g.attributes)) {
+    const a = new THREE.BufferAttribute(new Float32Array(usados.length * attr.itemSize), attr.itemSize, attr.normalized);
+    usados.forEach((i, n) => { for (let c = 0; c < attr.itemSize; c++) a.setComponent(n, c, attr.getComponent(i, c)); });
+    pieza.setAttribute(nombre, a);
+  }
+  // Simetría respecto al centro de la puerta en Z, llevada a ejes de la puerta (cambia el sentido de las caras)
+  const zc = (PUERTA.z0 + PUERTA.z1) / 2;
+  const p = pieza.attributes.position, nrm = pieza.attributes.normal;
+  for (let n = 0; n < p.count; n++) {
+    v.fromBufferAttribute(p, n).applyMatrix4(malla.matrixWorld);
+    v.z = 2 * zc - v.z;
+    puerta.worldToLocal(v);
+    p.setXYZ(n, v.x, v.y, v.z);
+    if (nrm) nrm.setZ(n, -nrm.getZ(n));
+  }
+  pieza.setIndex(tris.flatMap((t) => [nuevo.get(idx.getX(t)), nuevo.get(idx.getX(t + 2)), nuevo.get(idx.getX(t + 1))]));
+  const pomo = new THREE.Mesh(pieza, malla.material);
+  pomo.name = 'Oficina_puerta_pomo';
+  puerta.add(pomo);
+  anularTriangulos(malla, tris);
+}
+
+// Triángulos (posición en el índice) de una malla con los tres vértices dentro de la caja
+function triangulosDentro(malla, caja) {
+  const g = malla.geometry, pos = g.attributes.position, idx = g.index;
+  if (!idx) return [];
+  malla.updateMatrixWorld(true);
+  const v = new THREE.Vector3();
+  const dentro = (i) => caja.containsPoint(v.fromBufferAttribute(pos, i).applyMatrix4(malla.matrixWorld));
+  const tris = [];
+  for (let t = 0; t < idx.count; t += 3) {
+    if (dentro(idx.getX(t)) && dentro(idx.getX(t + 1)) && dentro(idx.getX(t + 2))) tris.push(t);
+  }
+  return tris;
+}
+
+function anularTriangulos(malla, tris) {
+  const idx = malla.geometry.index;
+  for (const t of tris) { const a = idx.getX(t); idx.setX(t + 1, a); idx.setX(t + 2, a); }
+  idx.needsUpdate = true;
+}
+
+// Jardinera junto a la puerta, por dentro de la oficina (caja amarilla de 1,0 × 0,46 m con su tierra, en la
+// malla fija de la oficina, y una palmera y dos helechos): se quita para dejar libre la entrada.
+// En el bloque oficina.blend sigue estando; si se quita allí, esto deja de encontrar nada y no hace nada.
+const JARDINERA_PUERTA = new THREE.Box3(new THREE.Vector3(2.55, 4.6, -3.75), new THREE.Vector3(3.65, 5.2, -3.15));
+function quitarJardineraPuerta(root) {
+  const oficina = root.getObjectByName('LM_oficina');
+  oficina?.traverse((o) => {
+    if (!o.isMesh || o.isInstancedMesh) return;
+    const tris = triangulosDentro(o, JARDINERA_PUERTA);
+    if (tris.length) anularTriangulos(o, tris);
+  });
+  const plantas = [];
+  const centro = new THREE.Vector3();
+  root.traverse((o) => {
+    if (!o.isMesh || !/^(Palma|Helecho)/.test(o.name)) return;
+    new THREE.Box3().setFromObject(o).getCenter(centro);
+    centro.y = 4.9; // la base, a la altura de la jardinera
+    if (JARDINERA_PUERTA.containsPoint(centro)) plantas.push(/^(Palma|Helecho)/.test(o.parent?.name) ? o.parent : o);
+  });
+  plantas.forEach((o) => o.removeFromParent());
+  // Su sombra horneada en el suelo (x 2,5…3,5 / z −3,2…−3,6) se tapa con el suelo libre de 1,2 m más allá
+  if (CON_LUZ) borrarSombraHorneada(root, { x0: 2.47, x1: 3.68, z0: -3.74, z1: -3.16, y: 4.678 }, 1.2);
+}
+
+// Tapa en el mapa de luz del suelo la sombra horneada de algo que el visor ha quitado: copia encima la luz
+// de una franja de suelo libre desplazada "dx" en X (mismas Z, así conserva la sombra del pie del cristal).
+// zona = { x0, x1, z0, z1, y } en metros; y = altura del piso.
+function borrarSombraHorneada(root, zona, dx) {
+  const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3(), q = new THREE.Vector3(), w = new THREE.Vector3();
+  q.set((zona.x0 + zona.x1) / 2, zona.y, (zona.z0 + zona.z1) / 2);
+  // Cara de arriba del piso: triángulo horizontal a la altura del piso que contiene el centro de la zona
+  let suelo = null;
+  root.traverse((o) => {
+    if (suelo || !o.isMesh || !o.material?.lightMap || !o.geometry.attributes.uv1 || !o.geometry.index) return;
+    const pos = o.geometry.attributes.position, idx = o.geometry.index;
+    o.updateMatrixWorld(true);
+    for (let t = 0; t < idx.count; t += 3) {
+      a.fromBufferAttribute(pos, idx.getX(t)).applyMatrix4(o.matrixWorld);
+      b.fromBufferAttribute(pos, idx.getX(t + 1)).applyMatrix4(o.matrixWorld);
+      c.fromBufferAttribute(pos, idx.getX(t + 2)).applyMatrix4(o.matrixWorld);
+      if (Math.abs(a.y - zona.y) > 0.005 || Math.abs(b.y - zona.y) > 0.005 || Math.abs(c.y - zona.y) > 0.005) continue;
+      THREE.Triangle.getBarycoord(q, a, b, c, w);
+      if (w.x >= 0 && w.y >= 0 && w.z >= 0) { suelo = { o, t }; return; }
+    }
+  });
+  if (!suelo) return;
+  const { o, t } = suelo;
+  const idx = o.geometry.index, uv = o.geometry.attributes.uv1;
+  const ia = idx.getX(t), ib = idx.getX(t + 1), ic = idx.getX(t + 2);
+  const tex = o.material.lightMap, img = tex.image;
+  const W = img.width, H = img.height;
+  // UV de luz lineal sobre el plano del piso (flipY = false: v = fila de la imagen)
+  const aPx = (x, z) => {
+    q.set(x, zona.y, z);
+    THREE.Triangle.getBarycoord(q, a, b, c, w);
+    return [(w.x * uv.getX(ia) + w.y * uv.getX(ib) + w.z * uv.getX(ic)) * W, (w.x * uv.getY(ia) + w.y * uv.getY(ib) + w.z * uv.getY(ic)) * H];
+  };
+  const esq = [aPx(zona.x0, zona.z0), aPx(zona.x1, zona.z0), aPx(zona.x0, zona.z1), aPx(zona.x1, zona.z1)];
+  const i0 = Math.floor(Math.min(...esq.map((e) => e[0]))), i1 = Math.ceil(Math.max(...esq.map((e) => e[0])));
+  const j0 = Math.floor(Math.min(...esq.map((e) => e[1]))), j1 = Math.ceil(Math.max(...esq.map((e) => e[1])));
+  const [di, dj] = [aPx(zona.x0 + dx, zona.z0)[0] - esq[0][0], aPx(zona.x0 + dx, zona.z0)[1] - esq[0][1]].map(Math.round);
+  const lienzo = img instanceof HTMLCanvasElement ? img : Object.assign(document.createElement('canvas'), { width: W, height: H });
+  const ctx = lienzo.getContext('2d', { willReadFrequently: true });
+  if (lienzo !== img) ctx.drawImage(img, 0, 0);
+  ctx.putImageData(ctx.getImageData(i0 + di, j0 + dj, i1 - i0 + 1, j1 - j0 + 1), i0, j0);
+  tex.image = lienzo;   // las copias del mapa (otro canal UV) comparten la imagen
+  tex.needsUpdate = true;
+}
+
+function prepararPuerta(root) {
+  const puerta = root.getObjectByName('Oficina_puerta');
+  const vinilo = root.getObjectByName('Vinilo_O');
+  if (!puerta) return;
+  PUERTA.obj = puerta;
+  PUERTA.base = puerta.position.clone();
+  moverPomo(root, puerta);
+  if (!vinilo || vinilo.geometry.attributes.position.count !== 4) return;
+  vinilo.updateMatrixWorld(true);
+  const pos = vinilo.geometry.attributes.position, uv = vinilo.geometry.attributes.uv;
+  const v = [...Array(4)].map((_, i) => ({
+    p: new THREE.Vector3().fromBufferAttribute(pos, i).applyMatrix4(vinilo.matrixWorld),
+    u: uv.getX(i), w: uv.getY(i),
+  }));
+  const zs = v.map((e) => e.p.z), za = Math.min(...zs), zb = Math.max(...zs);
+  const ua = v.find((e) => e.p.z === za).u, ub = v.find((e) => e.p.z === zb).u;
+  const ys = v.map((e) => e.p.y), ya = Math.min(...ys), yb = Math.max(...ys);
+  const x = v[0].p.x;
+  const tramo = (z0, z1) => {
+    const u = (z) => ua + (ub - ua) * (z - za) / (zb - za);
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.Float32BufferAttribute([x, yb, z0, x, ya, z0, x, yb, z1, x, ya, z1], 3));
+    g.setAttribute('uv', new THREE.Float32BufferAttribute([u(z0), 0, u(z0), 1, u(z1), 0, u(z1), 1], 2));
+    g.setIndex([0, 1, 2, 2, 1, 3]);
+    g.computeVertexNormals();
+    const m = new THREE.Mesh(g, vinilo.material);
+    m.name = 'Vinilo_O';
+    return m;
+  };
+  vinilo.parent.add(tramo(za, PUERTA.z0), tramo(PUERTA.z1, zb));
+  const enPuerta = tramo(PUERTA.z0, PUERTA.z1);
+  enPuerta.position.sub(puerta.getWorldPosition(new THREE.Vector3()));
+  puerta.add(enPuerta);
+  vinilo.removeFromParent();
+}
+
+function moverPuerta(dt) {
+  if (!PUERTA.obj || !character) return;
+  const p = character.root.position;
+  const cerca = character.level === 'mezzanine' && Math.hypot(p.x - PUERTA.centro.x, p.z - PUERTA.centro.z) < PUERTA.abre;
+  PUERTA.apertura = THREE.MathUtils.clamp(PUERTA.apertura + (cerca ? dt : -dt) * 1.2, 0, 1);
+  const suave = (t) => { t = THREE.MathUtils.clamp(t, 0, 1); return t * t * (3 - 2 * t); };
+  const ts = PUERTA.tSalida;
+  const fuera = suave(PUERTA.apertura / ts);                    // 1.º sale del marco
+  const corre = suave((PUERTA.apertura - ts) / (1 - ts));       // 2.º se desliza
+  PUERTA.obj.position.set(PUERTA.base.x - PUERTA.salida * fuera, PUERTA.base.y, PUERTA.base.z - PUERTA.recorrido * corre);
+}
+
 async function init() {
   try {
     let pNave = 0, pAsesor = 0;
@@ -257,10 +468,13 @@ async function init() {
       o.receiveShadow = true;
 
       // Registrar superficies clicables para navegación
-      if (o.name === 'Suelo' || mn === 'Hormigon_pulido' || mn === 'Gris_oscuro_suelo' || o.name.toLowerCase().includes('tablero')) {
+      // La chapa de la pasarela se pisa como suelo; la de la escalera lleva a subir o bajar
+      let enPasarela = false;
+      for (let p = o; p; p = p.parent) if (p.name === 'Pasarela_9') enPasarela = true;
+      if (o.name === 'Suelo' || mn === 'Hormigon_pulido' || mn === 'Gris_oscuro_suelo' || o.name.toLowerCase().includes('tablero')
+        || (enPasarela && mn === 'Peldano_chapa')) {
         clickableGround.push(o);
-      }
-      if (mn === 'Peldano_chapa' || (o.parent && o.parent.name.toLowerCase().includes('escalera'))) {
+      } else if (mn === 'Peldano_chapa' || (o.parent && o.parent.name.toLowerCase().includes('escalera'))) {
         clickableStair.push(o);
       }
     });
@@ -270,8 +484,21 @@ async function init() {
     scene.add(naveRoot);
     if (CON_LUZ) sombrasFijas(naveRoot);
 
-    // 2. Montar personaje vendedor_senior
-    character = new CharacterController(scene, asesorGltf);
+    // 2. Colisiones: zonas transitables sacadas de la geometría (antes de añadir el personaje)
+    prepararPuerta(naveRoot);
+    quitarJardineraPuerta(naveRoot);
+    mapa = new MapaColisiones().construir(naveRoot);
+    // La hoja abierta (con su pomo) queda por fuera del marco, delante del vidrio fijo
+    mapa.bloquear('mezzanine', 2.34, 2.44, PUERTA.z0 - PUERTA.recorrido, PUERTA.z1 - PUERTA.recorrido);
+    prepararChoqueCamara(naveRoot);
+    if (DEPURAR) {
+      console.info(`Mapa de colisiones: ${mapa.msConstruccion} ms`);
+      scene.add(mapa.capaDepuracion('ground', 0.03), mapa.capaDepuracion('mezzanine', STAIR.yMezz + 0.06));
+    }
+
+    // 3. Montar personaje vendedor_senior
+    character = new CharacterController(scene, asesorGltf, mapa);
+    if (DEPURAR) window.visor = { scene, camera, character, mapa, tpState, renderer };
 
     // Posición inicial de cámara mirando al técnico y la escalera
     camera.position.set(-8.6, 2.15, 2.3);
@@ -358,14 +585,20 @@ canvas.addEventListener('pointerup', (e) => {
       return;
     }
 
-    // 2. ¿Hizo clic en el suelo o en el tablero de la entreplanta? -> caminar hasta allí
+    // 2. ¿Hizo clic en el suelo o en el tablero de la entreplanta? -> caminar hasta allí por un camino libre.
+    //    Si es la otra planta, primero sube o baja la escalera.
     const groundHits = raycaster.intersectObjects(clickableGround, false);
-    if (groundHits.length) {
-      // Filtrar por el nivel actual del personaje
-      const targetY = character.level === 'mezzanine' ? STAIR.yTop : 0;
-      const hit = groundHits.find((h) => Math.abs(h.point.y - targetY) < 0.65);
-      if (hit) {
-        character.walkTo(hit.point, { showRing: true });
+    const hit = groundHits.find((h) => Math.abs(h.point.y) < 0.65 || Math.abs(h.point.y - STAIR.yTop) < 0.65);
+    if (hit) {
+      const arriba = hit.point.y > 2;
+      const punto = hit.point.clone();
+      if (arriba === (character.level === 'mezzanine')) {
+        character.walkTo(punto, { showRing: true });
+      } else {
+        character.showRing(punto);
+        const luego = () => character.walkTo(punto, { showRing: true });
+        if (arriba) character.startClimbUp(luego);
+        else character.startClimbDown(luego);
       }
     }
   }
@@ -419,28 +652,58 @@ const clock = new THREE.Clock();
 const desiredPos = new THREE.Vector3();
 const desiredLook = new THREE.Vector3();
 
+// Cámara que se frena: rayos desde la cabeza del personaje hacia la cámara (centro y 4 esquinas del
+// plano cercano). Si algo se interpone, la cámara se acerca de golpe; al quedar libre, se aleja suave.
+const rayoCam = new THREE.Raycaster();
+rayoCam.firstHitOnly = true;
+const camDir = new THREE.Vector3();
+const camLado = new THREE.Vector3();
+const camArriba = new THREE.Vector3();
+const camOrigen = new THREE.Vector3();
+const MARGEN_CAM = 0.28;
+let distCam = tpState.dist;
+
+function distanciaLibre(look, dir, dist) {
+  if (!choqueCamara.length) return dist;
+  camLado.crossVectors(dir, THREE.Object3D.DEFAULT_UP).normalize();
+  camArriba.crossVectors(camLado, dir).normalize();
+  let libre = dist;
+  for (const [a, b] of [[0, 0], [1, 1], [1, -1], [-1, 1], [-1, -1]]) {
+    camOrigen.copy(look).addScaledVector(camLado, a * 0.16).addScaledVector(camArriba, b * 0.1);
+    rayoCam.set(camOrigen, dir);
+    rayoCam.far = dist + MARGEN_CAM;
+    const h = rayoCam.intersectObjects(choqueCamara, false)[0];
+    if (h) libre = Math.min(libre, h.distance - MARGEN_CAM);
+  }
+  return Math.max(0.35, libre);
+}
+
 renderer.setAnimationLoop(() => {
   const dt = Math.min(clock.getDelta(), 0.08);
 
   if (character) {
     const manual = getManualMoveInput();
     character.update(dt, manual.vec, manual.rawFwd, manual.rawRight);
+    moverPuerta(dt);
 
     const p = character.root.position;
     const lookY = p.y + 1.42;
     desiredLook.set(p.x, lookY, p.z);
-    const horiz = Math.cos(tpState.pitch) * tpState.dist;
-    const vert = Math.sin(tpState.pitch) * tpState.dist;
-    desiredPos.set(
-      p.x + Math.sin(tpState.yaw) * horiz,
-      lookY + vert + 0.2,
-      p.z + Math.cos(tpState.yaw) * horiz,
-    );
+    const k = 1 - Math.exp(-dt * 7.5);
+    tpState.smoothLook.lerp(desiredLook, k);
+
+    // Dirección de la órbita desde el punto de mira; la distancia la recorta lo que haya en medio
+    camDir.set(
+      Math.sin(tpState.yaw) * Math.cos(tpState.pitch),
+      Math.sin(tpState.pitch),
+      Math.cos(tpState.yaw) * Math.cos(tpState.pitch),
+    ).normalize();
+    const tope = distanciaLibre(tpState.smoothLook, camDir, tpState.dist);
+    distCam = tope < distCam ? tope : THREE.MathUtils.lerp(distCam, tope, 1 - Math.exp(-dt * 3.0));
+    desiredPos.copy(tpState.smoothLook).addScaledVector(camDir, distCam);
     desiredPos.clamp(NAVE_MIN, NAVE_MAX);
 
-    const k = 1 - Math.exp(-dt * 7.5);
-    tpState.smoothPos.lerp(desiredPos, k);
-    tpState.smoothLook.lerp(desiredLook, k);
+    tpState.smoothPos.copy(desiredPos);
     camera.position.copy(tpState.smoothPos);
     camera.lookAt(tpState.smoothLook);
   }

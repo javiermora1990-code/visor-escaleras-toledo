@@ -24,17 +24,6 @@ export const STAIR = {
   topPos: new THREE.Vector3(1.38, 4.678, -4.0),
 };
 
-// Obstáculos 2D en planta baja [minX, maxX, minZ, maxZ]
-const GROUND_OBSTACLES = [
-  [-8.25, -5.35, -10.0, -8.95],  // Banco de trabajo
-  [-8.85, -4.95, -7.55, -6.05],  // Pasarela de 9 peldaños
-  [-4.15,  1.25, -4.68, -3.32],  // Huella lateral de la escalera
-  [-5.35, -4.15, -9.85, -9.10],  // Banner Toledo
-  [-15.0, -13.1, -10.0,  9.50],  // Racks muro oeste
-  [-15.0,  15.0,   7.8, 10.00],  // Racks muro sur
-  [ 2.10, 14.30, -9.60, -1.00],  // Zona racks y bancos bajo entreplanta
-];
-
 function wrapAngle(a) {
   while (a > Math.PI) a -= Math.PI * 2;
   while (a < -Math.PI) a += Math.PI * 2;
@@ -42,7 +31,9 @@ function wrapAngle(a) {
 }
 
 export class CharacterController {
-  constructor(scene, gltf) {
+  // mapa: MapaColisiones (js/colisiones.js), sacado de la geometría de la nave
+  constructor(scene, gltf, mapa) {
+    this.mapa = mapa;
     this.scene = scene;
     this.root = new THREE.Group();
     this.root.name = 'AsesorSenior';
@@ -75,6 +66,10 @@ export class CharacterController {
       }
     });
 
+    this.model.traverse((o) => {
+      if (o.isMesh && (o.material?.name || '').includes('high-poly')) this._corregirOjos(o);
+    });
+
     // Posición inicial elegante cerca del pie de la escalera mirando al visitante
     this.root.position.set(-5.7, 0, -2.0);
     this.yaw = Math.atan2(-2.5, 5.0);
@@ -104,6 +99,7 @@ export class CharacterController {
     this.level = 'ground'; // 'ground' | 'mezzanine'
     this.mode = 'idle';    // 'idle' | 'walk_to' | 'on_stairs' | 'climb_up' | 'climb_down' | 'action_once'
     this.targetPos = null;
+    this.path = [];        // puntos de paso del clic (el último es targetPos)
     this.targetYaw = null;
     this.onArrive = null;
     this.stairS = 0;       // progreso en [0, CLIMB_SPAN] (0 = suelo, CLIMB_SPAN = peldaño 21)
@@ -120,6 +116,30 @@ export class CharacterController {
 
     // Arrancar en reposo; la bienvenida la lanza el botón de entrada
     this.playAnim('Idle', { fade: 0 });
+  }
+
+  // Ojos (malla "high-poly"): cada ojo trae el globo y, por fuera, la córnea. La córnea tiene todas sus UV en
+  // la esquina negra de la textura (u, v > 0,9) y, opaca, tapaba la esclerótica. Se pasa a un segundo grupo
+  // con material de córnea: casi transparente y con barniz, para que conserve el brillo del ojo.
+  _corregirOjos(o) {
+    const g = o.geometry, uv = g.attributes.uv, idx = g.index;
+    if (!uv || !idx) return;
+    const globo = [], cornea = [];
+    for (let t = 0; t < idx.count; t += 3) {
+      const tri = [idx.getX(t), idx.getX(t + 1), idx.getX(t + 2)];
+      const enEsquina = tri.every((i) => uv.getX(i) > 0.9 && uv.getY(i) > 0.9);
+      (enEsquina ? cornea : globo).push(...tri);
+    }
+    if (!cornea.length) return;
+    g.setIndex([...globo, ...cornea]);
+    g.clearGroups();
+    g.addGroup(0, globo.length, 0);
+    g.addGroup(globo.length, cornea.length, 1);
+    const corneaMat = new THREE.MeshPhysicalMaterial({
+      name: 'Cornea', color: 0xffffff, transparent: true, opacity: 0.05,
+      roughness: 0.03, metalness: 0, clearcoat: 1, clearcoatRoughness: 0.03, depthWrite: false,
+    });
+    o.material = [o.material, corneaMat];
   }
 
   _createTargetRing() {
@@ -191,14 +211,20 @@ export class CharacterController {
 
   walkTo(point, { showRing = true, endYaw = null, onArrive = null } = {}) {
     if (this.mode === 'climb_up' || this.mode === 'climb_down') return;
-    const p = point.clone();
-    p.y = this.level === 'mezzanine' ? STAIR.yMezz : 0;
-    this._clampPosition(p, this.level);
+    this.path = this.mapa.camino(this.level, this.root.position, point);
+    for (const q of this.path) q.y = this.mapa.altura(this.level, q.x, q.z);
+    if (!this.path.length) this.path = [this.root.position.clone()];
+    const p = this.path[this.path.length - 1];
     this.targetPos = p;
     this.targetYaw = endYaw;
     this.onArrive = onArrive;
     this.mode = 'walk_to';
     if (showRing) this.showRing(p);
+  }
+
+  // Lejos del pie (o de la cabeza) de la escalera, primero va hasta allí por un camino libre
+  _lejosDe(p) {
+    return Math.hypot(this.root.position.x - p.x, this.root.position.z - p.z) > 0.7;
   }
 
   startClimbUp(onDone = null) {
@@ -207,6 +233,10 @@ export class CharacterController {
     if (this.level === 'mezzanine') {
       // Ya está arriba: llevar al rellano junto a la escalera
       this.walkTo(STAIR.topPos, { showRing: false, endYaw: -Math.PI / 2, onArrive: onDone });
+      return;
+    }
+    if (this._lejosDe(STAIR.footPos)) {
+      this.walkTo(STAIR.footPos, { showRing: false, onArrive: () => this.startClimbUp(onDone) });
       return;
     }
     this.mode = 'climb_up';
@@ -219,6 +249,10 @@ export class CharacterController {
     this.onArrive = onDone;
     if (this.level === 'ground') {
       this.walkTo(STAIR.footPos, { showRing: false, endYaw: Math.PI / 2, onArrive: onDone });
+      return;
+    }
+    if (this._lejosDe(STAIR.topPos)) {
+      this.walkTo(STAIR.topPos, { showRing: false, onArrive: () => this.startClimbDown(onDone) });
       return;
     }
     this.mode = 'climb_down';
@@ -265,40 +299,11 @@ export class CharacterController {
     }
   }
 
-  _clampPosition(p, level) {
-    if (level === 'mezzanine') {
-      // Rellano frente a oficina (x: 1.08..2.25, z: -8.9..-1.15) o pasillo frontal (z: -1.45..-1.12)
-      p.x = THREE.MathUtils.clamp(p.x, 1.08, 13.4);
-      p.z = THREE.MathUtils.clamp(p.z, -8.9, -1.15);
-      // Evitar atravesar los cristales de la oficina (x > 2.25 y z < -1.55)
-      if (p.x > 2.25 && p.z < -1.55) {
-        const dx = p.x - 2.25;
-        const dz = -1.55 - p.z;
-        if (dx < dz) p.x = 2.25;
-        else p.z = -1.55;
-      }
-      p.y = STAIR.yMezz;
-      return;
-    }
-
-    p.x = THREE.MathUtils.clamp(p.x, -12.9, 13.6);
-    p.z = THREE.MathUtils.clamp(p.z, -9.05, 7.6);
-    p.y = 0;
-
-    // Empujar suavemente fuera de obstáculos AABB
-    for (const [minX, maxX, minZ, maxZ] of GROUND_OBSTACLES) {
-      if (p.x > minX && p.x < maxX && p.z > minZ && p.z < maxZ) {
-        const dl = p.x - minX;
-        const dr = maxX - p.x;
-        const db = p.z - minZ;
-        const df = maxZ - p.z;
-        const m = Math.min(dl, dr, db, df);
-        if (m === dl) p.x = minX;
-        else if (m === dr) p.x = maxX;
-        else if (m === db) p.z = minZ;
-        else p.z = maxZ;
-      }
-    }
+  // Pisa la altura del suelo (sube los 11 cm de la pasarela con un paso suave, sin saltos)
+  _pisar(dt) {
+    const p = this.root.position;
+    const y = this.mapa.altura(this.level, p.x, p.z);
+    p.y = Math.abs(p.y - y) < 0.002 ? y : THREE.MathUtils.lerp(p.y, y, 1 - Math.exp(-dt * 14));
   }
 
   _turnToward(targetYaw, dt, speed = 7.5) {
@@ -374,10 +379,15 @@ export class CharacterController {
         return;
       }
 
-      this.root.position.x = nextX;
-      this.root.position.z = nextZ;
-      this._clampPosition(this.root.position, this.level);
-      this.playAnim('Caminar', { fade: 0.18, timeScale: WALK_TIME_SCALE });
+      // Contra un obstáculo resbala a lo largo; si casi no avanza, se queda quieto (no anda en el sitio)
+      const antes = this.root.position.clone();
+      if (this.mapa.mover(this.level, this.root.position, nextX, nextZ) > 0.3) {
+        this.playAnim('Caminar', { fade: 0.18, timeScale: WALK_TIME_SCALE });
+      } else {
+        this.root.position.copy(antes); // sin patinar contra el obstáculo
+        this.playAnim('Idle', { fade: 0.2 });
+      }
+      this._pisar(dt);
       return;
     }
 
@@ -394,10 +404,16 @@ export class CharacterController {
     }
 
     if (this.mode === 'walk_to' && this.targetPos) {
-      const dx = this.targetPos.x - this.root.position.x;
-      const dz = this.targetPos.z - this.root.position.z;
+      // Puntos de paso intermedios: se pasa al siguiente sin pararse
+      let wp = this.path[0] || this.targetPos;
+      while (this.path.length > 1 && Math.hypot(wp.x - this.root.position.x, wp.z - this.root.position.z) < 0.15) {
+        this.path.shift();
+        wp = this.path[0];
+      }
+      const dx = wp.x - this.root.position.x;
+      const dz = wp.z - this.root.position.z;
       const dist = Math.hypot(dx, dz);
-      if (dist < 0.08) {
+      if (dist < 0.08 && wp === this.targetPos) {
         this.root.position.x = this.targetPos.x;
         this.root.position.z = this.targetPos.z;
         this.ring.visible = false;
@@ -426,7 +442,7 @@ export class CharacterController {
         this._turnToward(Math.atan2(dx, dz), dt, 9.0);
         this.root.position.x += (dx / dist) * step;
         this.root.position.z += (dz / dist) * step;
-        this._clampPosition(this.root.position, this.level);
+        this._pisar(dt);
         this.playAnim('Caminar', { fade: 0.18, timeScale: WALK_TIME_SCALE });
       }
       return;
