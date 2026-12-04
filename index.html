@@ -19,6 +19,23 @@
     </div>
   </div>
 
+  <!-- Selector de cámara -->
+  <div id="cam-modos" class="cam-modos" role="group" aria-label="Cámara">
+    <button type="button" data-modo="libre" aria-pressed="false" title="Cámara libre (V)">Libre</button>
+    <button type="button" data-modo="tercera" aria-pressed="true" title="3ª persona (V)">3ª persona</button>
+    <button type="button" data-modo="primera" aria-pressed="false" title="1ª persona (V)">1ª persona</button>
+  </div>
+
+  <!-- Dron (cámara libre) en táctil: subir y bajar -->
+  <div id="dron-alt" class="dron-alt" hidden>
+    <button type="button" data-alt="1" aria-label="Subir">▲</button>
+    <button type="button" data-alt="-1" aria-label="Bajar">▼</button>
+  </div>
+
+  <!-- 1ª persona: punto de mira y aviso para capturar el ratón -->
+  <div id="mira" class="mira" hidden aria-hidden="true"></div>
+  <div id="aviso-raton" class="aviso-raton" hidden>Clic para mirar con el ratón · Esc para soltarlo</div>
+
   <!-- Pantalla de carga -->
   <div id="loader" class="loader" role="status">
     <div class="loader-card">

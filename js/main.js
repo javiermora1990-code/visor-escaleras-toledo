@@ -7,6 +7,7 @@ import { computeBoundsTree, acceleratedRaycast } from 'three-mesh-bvh';
 import { CharacterController, STAIR } from './character.js';
 import { initJoystick } from './joystick.js';
 import { MapaColisiones } from './colisiones.js';
+import { Camaras } from './camaras.js';
 
 // Rayos acelerados (BVH): la cámara comprueba cada fotograma si tiene una pared o el tablero delante
 THREE.BufferGeometry.prototype.computeBoundsTree = computeBoundsTree;
@@ -67,23 +68,11 @@ scene.add(skylightFill);
 // ---------- Cámara ----------
 const camera = new THREE.PerspectiveCamera(48, window.innerWidth / window.innerHeight, 0.08, 180);
 
-// Límites interiores de la nave (márgenes respecto a ±15 x ±10 y techo 10.66 m)
-const NAVE_MIN = new THREE.Vector3(-14.5, 0.28, -9.5);
-const NAVE_MAX = new THREE.Vector3(14.5, 9.75, 9.5);
-
-// Cámara en 3ª persona (órbita alrededor del personaje, lado +Z mirando a escalera + oficina)
-const tpState = {
-  yaw: -0.62,            // cámara en -X/+Z mirando hacia +X/-Z (encuadre héroe con escalera, entreplanta y oficina)
-  pitch: 0.16,           // elevación natural
-  dist: 4.9,             // distancia zoom inicial
-  smoothPos: new THREE.Vector3(-8.5, 2.2, 1.8),
-  smoothLook: new THREE.Vector3(-4.2, 1.45, -3.0),
-};
+const camaras = new Camaras(camera, sun);
 
 let character = null;
 let naveRoot = null;
 let mapa = null;
-const choqueCamara = [];   // mallas que frenan la cámara
 const clickableGround = [];
 const clickableStair = [];
 const joyInput = initJoystick();
@@ -207,7 +196,7 @@ function prepararChoqueCamara(root) {
     while (p && p !== root && !CAMARA_CHOCA.test(p.name)) p = p.parent;
     if (!p || p === root) return;
     o.geometry.computeBoundsTree();
-    choqueCamara.push(o);
+    camaras.choque.push(o);
   });
 }
 
@@ -498,12 +487,11 @@ async function init() {
 
     // 3. Montar personaje vendedor_senior
     character = new CharacterController(scene, asesorGltf, mapa);
-    if (DEPURAR) window.visor = { scene, camera, character, mapa, tpState, renderer };
+    camaras.setCharacter(character);
+    if (DEPURAR) window.visor = { scene, camera, character, mapa, camaras, renderer };
 
     // Posición inicial de cámara mirando al técnico y la escalera
-    camera.position.set(-8.6, 2.15, 2.3);
-    tpState.smoothPos.copy(camera.position);
-    tpState.smoothLook.copy(character.root.position).add(new THREE.Vector3(0, 1.35, 0));
+    camaras.colocar(new THREE.Vector3(-8.6, 2.15, 2.3), character.root.position.clone().add(new THREE.Vector3(0, 1.35, 0)));
 
     // El navegador solo deja sonar la voz tras un toque: al entrar arranca la bienvenida
     setProgress('Listo', 100);
@@ -514,6 +502,7 @@ async function init() {
       character.greetWelcome();
       entrar.blur();
       loaderEl.classList.add('is-done');
+      document.body.classList.add('en-visor');
       setTimeout(() => { loaderEl.hidden = true; }, 380);
     }, { once: true });
   } catch (err) {
@@ -522,101 +511,192 @@ async function init() {
   }
 }
 
-// ---------- Entrada de teclado (WASD / Flechas / Espacio pausa) ----------
+
+// ---------- Selector de cámara (Libre · 3ª · 1ª) ----------
+const esTactil = 'ontouchstart' in window || navigator.maxTouchPoints > 0;
+const botonesCam = [...document.querySelectorAll('#cam-modos [data-modo]')];
+const miraEl = document.getElementById('mira');
+const avisoRaton = document.getElementById('aviso-raton');
+const ratonCapturado = () => document.pointerLockElement === canvas;
+
+function pintarModo(modo) {
+  botonesCam.forEach((b) => {
+    const on = b.dataset.modo === modo;
+    b.classList.toggle('is-on', on);
+    b.setAttribute('aria-pressed', String(on));
+  });
+  miraEl.hidden = modo !== 'primera';
+  altEl.hidden = !(modo === 'libre' && esTactil);
+  if (modo !== 'libre') altDron = 0;
+  avisoRaton.hidden = !(modo === 'primera' && !esTactil && !ratonCapturado());
+  if (modo !== 'primera' && ratonCapturado()) document.exitPointerLock();
+}
+camaras.onCambio = pintarModo;
+
+// Dron en táctil: botones de subir y bajar (se mantienen pulsados)
+const altEl = document.getElementById('dron-alt');
+let altDron = 0;
+altEl.querySelectorAll('[data-alt]').forEach((b) => {
+  const fin = () => { altDron = 0; b.classList.remove('is-on'); };
+  b.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    b.setPointerCapture(e.pointerId);
+    altDron = Number(b.dataset.alt);
+    b.classList.add('is-on');
+  });
+  b.addEventListener('pointerup', fin);
+  b.addEventListener('pointercancel', fin);
+});
+pintarModo(camaras.modo);
+botonesCam.forEach((b) => b.addEventListener('click', () => { camaras.setModo(b.dataset.modo); b.blur(); }));
+document.addEventListener('pointerlockchange', () => pintarModo(camaras.modo));
+
+// ---------- Teclado: WASD / flechas para moverse, Espacio pausa en la escalera, V cambia de cámara ----------
 const keys = new Set();
+const ORDEN_CAM = ['tercera', 'primera', 'libre'];
 window.addEventListener('keydown', (e) => {
   if (!loaderEl.hidden) return;
-  if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(e.code)) {
-    e.preventDefault();
-  }
+  if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(e.code)) e.preventDefault();
   if (e.code === 'Space' && !e.repeat && character) {
     character.togglePause();
+    return;
+  }
+  if (e.code === 'KeyV' && !e.repeat) {
+    camaras.setModo(ORDEN_CAM[(ORDEN_CAM.indexOf(camaras.modo) + 1) % ORDEN_CAM.length]);
     return;
   }
   keys.add(e.code);
 });
 window.addEventListener('keyup', (e) => keys.delete(e.code));
+window.addEventListener('blur', () => keys.clear());
 
-// ---------- Interacción de ratón / tacto (orbitar alrededor del personaje + clic en el suelo para caminar) ----------
+// ---------- Ratón y tacto ----------
+// Un dedo (o botón izquierdo): girar. Dos dedos: pellizco = zoom (en el dron, avanzar) y arrastre = mover el
+// dron de lado o en altura. Botón derecho o Mayús + arrastre: lo mismo. Toque sin arrastre: caminar.
+// 1ª persona con ratón: el primer clic captura el ratón (mirar como en un juego); Esc lo suelta.
 const raycaster = new THREE.Raycaster();
 const ndc = new THREE.Vector2();
-let pointerDown = null;
-let draggingCam = false;
+const punteros = new Map();   // pointerId -> { x, y }
+let gesto = null;             // { x0, y0, multi, arrastre, desplazar, pinch, cx, cy }
+
+const distPunteros = () => { const [a, b] = [...punteros.values()]; return Math.hypot(a.x - b.x, a.y - b.y); };
+const centroPunteros = () => { const [a, b] = [...punteros.values()]; return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }; };
+
+canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 
 canvas.addEventListener('pointerdown', (e) => {
-  if (e.button !== 0 && e.pointerType === 'mouse') return;
-  pointerDown = { x: e.clientX, y: e.clientY, lastX: e.clientX, lastY: e.clientY, id: e.pointerId };
-  draggingCam = false;
+  if (ratonCapturado()) {
+    gesto = { x0: 0, y0: 0, multi: false, arrastre: false, capturado: true };
+    return;
+  }
+  punteros.set(e.pointerId, { x: e.clientX, y: e.clientY });
   canvas.setPointerCapture(e.pointerId);
+  if (punteros.size === 1) {
+    gesto = { x0: e.clientX, y0: e.clientY, multi: false, arrastre: false, desplazar: e.button === 2 || e.shiftKey };
+  } else if (punteros.size === 2 && gesto) {
+    gesto.multi = true;
+    gesto.pinch = distPunteros();
+    ({ x: gesto.cx, y: gesto.cy } = centroPunteros());
+  }
 });
 
 canvas.addEventListener('pointermove', (e) => {
-  if (!pointerDown || e.pointerId !== pointerDown.id) return;
-  const dx = e.clientX - pointerDown.lastX;
-  const dy = e.clientY - pointerDown.lastY;
-  pointerDown.lastX = e.clientX;
-  pointerDown.lastY = e.clientY;
-
-  if (Math.hypot(e.clientX - pointerDown.x, e.clientY - pointerDown.y) > 5) {
-    draggingCam = true;
+  if (ratonCapturado()) {
+    camaras.girar(e.movementX, e.movementY, 0.55);
+    return;
   }
-
-  if (draggingCam) {
-    tpState.yaw -= dx * 0.0065;
-    tpState.pitch = THREE.MathUtils.clamp(tpState.pitch + dy * 0.0055, -0.12, 1.05);
+  const p = punteros.get(e.pointerId);
+  if (!p || !gesto) return;
+  const dx = e.clientX - p.x, dy = e.clientY - p.y;
+  p.x = e.clientX;
+  p.y = e.clientY;
+  if (punteros.size >= 2) {
+    const d = distPunteros();
+    if (d > 10 && gesto.pinch > 10) camaras.zoom(gesto.pinch / d);
+    gesto.pinch = d;
+    const c = centroPunteros();
+    camaras.desplazar(c.x - gesto.cx, c.y - gesto.cy);
+    gesto.cx = c.x;
+    gesto.cy = c.y;
+    return;
   }
+  if (gesto.multi) return; // queda un dedo tras el pellizco: no girar de golpe
+  if (Math.hypot(e.clientX - gesto.x0, e.clientY - gesto.y0) > 5) gesto.arrastre = true;
+  if (!gesto.arrastre) return;
+  if (gesto.desplazar) camaras.desplazar(dx, dy);
+  else camaras.girar(dx, dy);
 });
 
-canvas.addEventListener('pointerup', (e) => {
-  if (!pointerDown || e.pointerId !== pointerDown.id) return;
-  const wasClick = !draggingCam && Math.hypot(e.clientX - pointerDown.x, e.clientY - pointerDown.y) <= 6;
-  pointerDown = null;
+function finPuntero(e) {
+  if (gesto?.capturado) {
+    gesto = null;
+    if (e.type === 'pointerup' && e.button === 0) tocar(0, 0);
+    return;
+  }
+  if (!punteros.has(e.pointerId)) return;
+  punteros.delete(e.pointerId);
+  if (punteros.size || !gesto) return;
+  const fue = gesto;
+  gesto = null;
+  if (e.type !== 'pointerup' || fue.multi || fue.arrastre || fue.desplazar) return;
+  if (camaras.modo === 'primera' && !esTactil && e.pointerType === 'mouse') {
+    canvas.requestPointerLock?.();
+    return;
+  }
+  const r = canvas.getBoundingClientRect();
+  tocar(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1);
+}
+canvas.addEventListener('pointerup', finPuntero);
+canvas.addEventListener('pointercancel', finPuntero);
 
-  if (wasClick && character) {
-    const r = canvas.getBoundingClientRect();
-    ndc.set(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1);
-    raycaster.setFromCamera(ndc, camera);
+// Toque o clic en la escena (coordenadas normalizadas; en 1ª persona capturada, el centro de la pantalla)
+function tocar(x, y) {
+  if (!character) return;
+  ndc.set(x, y);
+  raycaster.setFromCamera(ndc, camera);
 
-    // 1. ¿Hizo clic sobre la escalera? -> subir o bajar automáticamente
-    const stairHits = raycaster.intersectObjects(clickableStair, false);
-    if (stairHits.length && stairHits[0].distance < 22) {
-      if (character.level === 'ground') character.startClimbUp();
-      else character.startClimbDown();
-      return;
-    }
+  // Cámara libre (dron): tocar no hace nada; el personaje se queda quieto
+  if (camaras.modo === 'libre') return;
 
-    // 2. ¿Hizo clic en el suelo o en el tablero de la entreplanta? -> caminar hasta allí por un camino libre.
-    //    Si es la otra planta, primero sube o baja la escalera.
-    const groundHits = raycaster.intersectObjects(clickableGround, false);
-    const hit = groundHits.find((h) => Math.abs(h.point.y) < 0.65 || Math.abs(h.point.y - STAIR.yTop) < 0.65);
-    if (hit) {
-      const arriba = hit.point.y > 2;
-      const punto = hit.point.clone();
-      if (arriba === (character.level === 'mezzanine')) {
-        character.walkTo(punto, { showRing: true });
-      } else {
-        character.showRing(punto);
-        const luego = () => character.walkTo(punto, { showRing: true });
-        if (arriba) character.startClimbUp(luego);
-        else character.startClimbDown(luego);
-      }
+  // 1. ¿Clic sobre la escalera? -> subir o bajar automáticamente
+  const stairHits = raycaster.intersectObjects(clickableStair, false);
+  if (stairHits.length && stairHits[0].distance < 22) {
+    if (character.level === 'ground') character.startClimbUp();
+    else character.startClimbDown();
+    return;
+  }
+
+  // 2. ¿Clic en el suelo o en el tablero de la entreplanta? -> caminar hasta allí por un camino libre.
+  //    Si es la otra planta, primero sube o baja la escalera.
+  const groundHits = raycaster.intersectObjects(clickableGround, false);
+  const hit = groundHits.find((h) => Math.abs(h.point.y) < 0.65 || Math.abs(h.point.y - STAIR.yTop) < 0.65);
+  if (hit) {
+    const arriba = hit.point.y > 2;
+    const punto = hit.point.clone();
+    if (arriba === (character.level === 'mezzanine')) {
+      character.walkTo(punto, { showRing: true });
+    } else {
+      character.showRing(punto);
+      const luego = () => character.walkTo(punto, { showRing: true });
+      if (arriba) character.startClimbUp(luego);
+      else character.startClimbDown(luego);
     }
   }
-});
+}
 
 canvas.addEventListener('wheel', (e) => {
   e.preventDefault();
-  tpState.dist = THREE.MathUtils.clamp(tpState.dist + e.deltaY * 0.0035, 2.2, 8.2);
+  camaras.zoom(Math.exp(e.deltaY * 0.0011));
 }, { passive: false });
 
 // ---------- Bucle principal ----------
+const camFwd = new THREE.Vector3();
 function getManualMoveInput() {
   let fwd = 0, right = 0;
   if (keys.has('KeyW') || keys.has('ArrowUp')) fwd += 1;
   if (keys.has('KeyS') || keys.has('ArrowDown')) fwd -= 1;
   if (keys.has('KeyD') || keys.has('ArrowRight')) right += 1;
   if (keys.has('KeyA') || keys.has('ArrowLeft')) right -= 1;
-
   if (Math.abs(joyInput.x) > 0.1 || Math.abs(joyInput.y) > 0.1) {
     right += joyInput.x;
     fwd += joyInput.y;
@@ -624,15 +704,10 @@ function getManualMoveInput() {
   if (Math.abs(fwd) < 0.01 && Math.abs(right) < 0.01) return { vec: null, rawFwd: 0, rawRight: 0 };
 
   // Dirección relativa a hacia dónde mira la cámara en el plano XZ
-  const camFwd = new THREE.Vector3();
-  camera.getWorldDirection(camFwd);
-  camFwd.y = 0;
-  if (camFwd.lengthSq() < 1e-4) camFwd.set(0, 0, -1);
-  camFwd.normalize();
+  camaras.adelante(camFwd);
   const camRight = new THREE.Vector3(-camFwd.z, 0, camFwd.x);
-
   return {
-    vec: camFwd.multiplyScalar(fwd).addScaledVector(camRight, right),
+    vec: camFwd.clone().multiplyScalar(fwd).addScaledVector(camRight, right),
     rawFwd: fwd,
     rawRight: right,
   };
@@ -649,63 +724,25 @@ window.addEventListener('resize', onResize);
 onResize();
 
 const clock = new THREE.Clock();
-const desiredPos = new THREE.Vector3();
-const desiredLook = new THREE.Vector3();
-
-// Cámara que se frena: rayos desde la cabeza del personaje hacia la cámara (centro y 4 esquinas del
-// plano cercano). Si algo se interpone, la cámara se acerca de golpe; al quedar libre, se aleja suave.
-const rayoCam = new THREE.Raycaster();
-rayoCam.firstHitOnly = true;
-const camDir = new THREE.Vector3();
-const camLado = new THREE.Vector3();
-const camArriba = new THREE.Vector3();
-const camOrigen = new THREE.Vector3();
-const MARGEN_CAM = 0.28;
-let distCam = tpState.dist;
-
-function distanciaLibre(look, dir, dist) {
-  if (!choqueCamara.length) return dist;
-  camLado.crossVectors(dir, THREE.Object3D.DEFAULT_UP).normalize();
-  camArriba.crossVectors(camLado, dir).normalize();
-  let libre = dist;
-  for (const [a, b] of [[0, 0], [1, 1], [1, -1], [-1, 1], [-1, -1]]) {
-    camOrigen.copy(look).addScaledVector(camLado, a * 0.16).addScaledVector(camArriba, b * 0.1);
-    rayoCam.set(camOrigen, dir);
-    rayoCam.far = dist + MARGEN_CAM;
-    const h = rayoCam.intersectObjects(choqueCamara, false)[0];
-    if (h) libre = Math.min(libre, h.distance - MARGEN_CAM);
-  }
-  return Math.max(0.35, libre);
-}
 
 renderer.setAnimationLoop(() => {
   const dt = Math.min(clock.getDelta(), 0.08);
 
   if (character) {
     const manual = getManualMoveInput();
-    character.update(dt, manual.vec, manual.rawFwd, manual.rawRight);
+    if (camaras.modo === 'libre') {
+      // En cámara libre las teclas y el joystick pilotan el dron, no al personaje
+      let sube = altDron;
+      if (keys.has('KeyE') || keys.has('PageUp')) sube += 1;
+      if (keys.has('KeyQ') || keys.has('PageDown')) sube -= 1;
+      camaras.moverLibre(manual.rawFwd, manual.rawRight, THREE.MathUtils.clamp(sube, -1, 1),
+        keys.has('ShiftLeft') || keys.has('ShiftRight'));
+      character.update(dt, null, 0, 0);
+    } else {
+      character.update(dt, manual.vec, manual.rawFwd, manual.rawRight);
+    }
     moverPuerta(dt);
-
-    const p = character.root.position;
-    const lookY = p.y + 1.42;
-    desiredLook.set(p.x, lookY, p.z);
-    const k = 1 - Math.exp(-dt * 7.5);
-    tpState.smoothLook.lerp(desiredLook, k);
-
-    // Dirección de la órbita desde el punto de mira; la distancia la recorta lo que haya en medio
-    camDir.set(
-      Math.sin(tpState.yaw) * Math.cos(tpState.pitch),
-      Math.sin(tpState.pitch),
-      Math.cos(tpState.yaw) * Math.cos(tpState.pitch),
-    ).normalize();
-    const tope = distanciaLibre(tpState.smoothLook, camDir, tpState.dist);
-    distCam = tope < distCam ? tope : THREE.MathUtils.lerp(distCam, tope, 1 - Math.exp(-dt * 3.0));
-    desiredPos.copy(tpState.smoothLook).addScaledVector(camDir, distCam);
-    desiredPos.clamp(NAVE_MIN, NAVE_MAX);
-
-    tpState.smoothPos.copy(desiredPos);
-    camera.position.copy(tpState.smoothPos);
-    camera.lookAt(tpState.smoothLook);
+    camaras.update(dt);
   }
 
   renderer.render(scene, camera);
